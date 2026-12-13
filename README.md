@@ -135,3 +135,5 @@ background-select --list         # 列出所有选项
 - GitLab 上的壁纸源对浏览器 UA 返回 406，脚本下载时用 curl 默认 UA。
 - waypaper 会把 `--folder` 写回自己的 config.ini，脚本用完会还原，
   不然本地池会被官方源的目录顶掉。
+
+  License: MIT
