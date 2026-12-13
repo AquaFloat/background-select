@@ -1,0 +1,168 @@
+# background-select 配置
+# 启用某项 = 把那一块每行开头的 # 删掉（空格别动，删完缩进正好对）
+# menu: true 让它出现在 fuzzel 主菜单；源一般留空，从「指定来源」子菜单进
+
+global:
+  # 全局 tag，会拼到每个查询里；选项自带 tag 另外追加，重复的以选项为准
+  tags: []
+  categories: "111"       # 111=general+anime+people，010=只有动漫
+  purity: "100"           # 100=SFW  010=sketchy  001=NSFW
+  min_resolution: 2560x1440
+  ratio: 16x9
+  sort: sorting=random    # 也可以写 sorting=favorites&order=desc
+
+  # online 轮询的随机图接口，想加源就往这里加一行
+  online_sources:
+    - https://rimg.zhuqiy.top/api/random?type=pc
+    - https://acg.yaohud.cn/dm/adaptive.php
+    - https://www.dmoe.cc/random.php
+    - https://random.moejue.cn/randbg?type=pc&size=0
+
+  # 各官方源用到的接口，换镜像只改这里
+  endpoints:
+    github: https://api.github.com/repos
+    gnome_api: https://gitlab.gnome.org/api/v4/projects/GNOME%2Fgnome-backgrounds/repository/tree?path=backgrounds&per_page=100
+    gnome_base: https://gitlab.gnome.org/GNOME/gnome-backgrounds/-/raw/main/backgrounds/
+    kde_api: https://invent.kde.org/api/v4/projects/plasma%2Fplasma-workspace-wallpapers/repository/tree
+    kde_base: https://invent.kde.org/plasma/plasma-workspace-wallpapers/-/raw/master
+    kdestore_api: https://api.kde-look.org/ocs/v1/content/data?categories=299&pagesize=20&sort=downloads
+    ubuntu_mirror: https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/u/ubuntu-wallpapers
+
+  ubuntu_debs:
+    - ubuntu-wallpapers_26.10.1_all.deb
+    - ubuntu-wallpapers-resolute_26.10.1_all.deb
+    - ubuntu-wallpapers-questing_25.10.2_all.deb
+    - ubuntu-wallpapers-plucky_25.04.2_all.deb
+    - ubuntu-wallpapers-oracular_25.04.2_all.deb
+    - ubuntu-wallpapers-noble_24.04.2_all.deb
+
+options:
+  # ---- 默认四项 ----
+  local:
+    label: 本地壁纸
+    kind: local
+    menu: true
+  online:
+    label: 在线随机动漫
+    kind: online
+    menu: true
+  source:
+    label: 指定来源
+    kind: source
+    menu: true
+    sources:
+      gnome:
+        label: GNOME 官方
+        type: gnome
+      kde:
+        label: KDE 官方
+        type: kde
+      kdestore:
+        label: KDE 社区图库
+        type: kde_store
+      fedora:
+        label: Fedora
+        type: github
+        repo: fedora-eln/backgrounds
+        path: default
+      ubuntu:
+        label: Ubuntu · local
+        type: ubuntu
+      mint:
+        label: Linux Mint
+        type: github
+        repo: 392781/mint-backgrounds
+        path: mint-backgrounds/wilma
+      cachyos:
+        label: CachyOS
+        type: github
+        repo: CachyOS/cachyos-wallpapers
+        path: usr/share/wallpapers/cachyos-wallpapers
+      elementary:
+        label: elementary OS
+        type: github
+        repo: elementary/wallpapers
+        path: backgrounds
+      popos:
+        label: Pop!_OS
+        type: github
+        repo: pop-os/wallpapers
+        path: original
+      opensuse:
+        label: openSUSE
+        type: github
+        repo: openSUSE/wallpapers
+        path: leap16
+      #alcy:
+      #  label: alcy(已停更)
+      #  type: direct
+      #  url: https://t.alcy.cc/pc/
+  search:
+    label: 关键词搜索
+    kind: search
+    menu: true
+
+  # ================= wallhaven 分类 =================
+  anime:
+    label: 动漫少女
+    kind: wallhaven
+    categories: "010"
+    tags: [girl]
+    sort: sorting=favorites&order=desc
+    atleast: 3840x2160
+    menu: true
+  #landscape:
+  #  label: 风景
+  #  kind: wallhaven
+  #  tags: [landscape]
+  #  menu: true
+  #nature:
+  #  label: 自然
+  #  kind: wallhaven
+  #  tags: [nature]
+  #  menu: true
+  #city:
+  #  label: 城市
+  #  kind: wallhaven
+  #  tags: [city]
+  #  menu: true
+  #cyberpunk:
+  #  label: 赛博朋克
+  #  kind: wallhaven
+  #  tags: [cyberpunk]
+  #  menu: true
+  #minimal:
+  #  label: 极简
+  #  kind: wallhaven
+  #  tags: [minimal]
+  #  menu: true
+  #space:
+  #  label: 星空
+  #  kind: wallhaven
+  #  tags: [space]
+  #  menu: true
+  #car:
+  #  label: 汽车
+  #  kind: wallhaven
+  #  tags: [car]
+  #  menu: true
+  #fantasy:
+  #  label: 奇幻
+  #  kind: wallhaven
+  #  tags: [fantasy]
+  #  menu: true
+  #pixel:
+  #  label: 像素
+  #  kind: wallhaven
+  #  tags: [pixel-art]
+  #  menu: true
+  #abstract:
+  #  label: 抽象
+  #  kind: wallhaven
+  #  tags: [abstract]
+  #  menu: true
+  #random:
+  #  label: 全站随机
+  #  kind: wallhaven
+  #  tags: []
+  #  menu: true

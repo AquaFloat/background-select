@@ -1,0 +1,1628 @@
+#!/usr/bin/env python3
+# background-select —— 本地随机 / 在线随机 / wallhaven 定向选图 / 关键词检索
+"""background-select 的 Python 实现，行为对齐 bash 版。
+
+单文件，只用标准库 + PyYAML。所有外部命令都走 subprocess 的 argv 列表，
+不经过 shell，所以配置里的字符串不会被当成命令执行。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - PyYAML 是本机必备
+    yaml = None
+
+
+# --------------------------------------------------------------------------
+# 常量 / 默认值
+# --------------------------------------------------------------------------
+
+HOME = os.path.expanduser("~")
+PROG = os.path.basename(sys.argv[0]) or "background-select"
+SCRIPT = os.path.abspath(__file__)
+DEVNULL = subprocess.DEVNULL
+
+
+def env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+def env_str(name, default):
+    raw = os.environ.get(name)
+    return raw if raw not in (None, "") else default
+
+
+LOCAL_DIR = env_str("BW_LOCAL_DIR", os.path.join(HOME, "Pictures", "Wallpapers"))
+SAVE_DIR = os.path.join(LOCAL_DIR, "wallhaven")
+ONLINE_DIR = os.path.join(LOCAL_DIR, "api-random-download")
+GALLERY_DIR = os.path.join(LOCAL_DIR, "gallery")
+
+KEEP = env_int("BW_KEEP", 60)
+ONLINE_KEEP = env_int("BW_ONLINE_KEEP", 40)
+ONLINE_TRIES = env_int("BW_ONLINE_TRIES", 4)
+GALLERY_KEEP = env_int("BW_GALLERY_KEEP", 40)
+GALLERY_TRIES = env_int("BW_GALLERY_TRIES", 3)
+
+MIN_RES = env_str("BW_MIN_RES", "2560x1440")
+RATIO = env_str("BW_RATIO", "16x9")
+PURITY = env_str("BW_PURITY", "100")
+UPSCALE_THRESHOLD = env_str("BW_UPSCALE", "1920")
+UPSCALE_MODE = env_str("BW_UPSCALE_MODE", "quality")
+
+API_HOST = "wallhaven.cc"
+CDN_HOST = "w.wallhaven.cc"
+BROWSER_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+DEFAULT_ONLINE_SOURCES = [
+    "https://rimg.zhuqiy.top/api/random?type=pc",
+    "https://acg.yaohud.cn/dm/adaptive.php",
+    "https://www.dmoe.cc/random.php",
+    "https://random.moejue.cn/randbg?type=pc&size=0",
+]
+
+DEFAULT_UBUNTU_DEBS = [
+    "ubuntu-wallpapers_26.10.1_all.deb",
+    "ubuntu-wallpapers-resolute_26.10.1_all.deb",
+    "ubuntu-wallpapers-questing_25.10.2_all.deb",
+    "ubuntu-wallpapers-plucky_25.04.2_all.deb",
+    "ubuntu-wallpapers-oracular_25.04.2_all.deb",
+    "ubuntu-wallpapers-noble_24.04.2_all.deb",
+]
+
+ENDPOINTS = {
+    "github": "https://api.github.com/repos",
+    "gnome_api": (
+        "https://gitlab.gnome.org/api/v4/projects/GNOME%2Fgnome-backgrounds"
+        "/repository/tree?path=backgrounds&per_page=100"
+    ),
+    "gnome_base": (
+        "https://gitlab.gnome.org/GNOME/gnome-backgrounds/-/raw/main/backgrounds/"
+    ),
+    "kde_api": (
+        "https://invent.kde.org/api/v4/projects/"
+        "plasma%2Fplasma-workspace-wallpapers/repository/tree"
+    ),
+    "kde_base": (
+        "https://invent.kde.org/plasma/plasma-workspace-wallpapers/-/raw/master"
+    ),
+    "kdestore_api": (
+        "https://api.kde-look.org/ocs/v1/content/data"
+        "?categories=299&pagesize=20&sort=downloads"
+    ),
+    "ubuntu_mirror": (
+        "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/u/ubuntu-wallpapers"
+    ),
+}
+
+GLOBAL_TAGS = []
+GLOBAL_CAT = "111"
+GLOBAL_SORT = "sorting=random"
+ONLINE_SOURCES = []
+UBUNTU_DEBS = []
+
+# wallhaven API/CDN 的真实 IP（DoH 解析后缓存）
+RESOLVE_API = []
+RESOLVE_CDN = []
+
+
+@dataclasses.dataclass
+class Option:
+    key: str
+    kind: str = "wallhaven"
+    label: str = ""
+    tags: list = dataclasses.field(default_factory=list)
+    categories: str = ""
+    sort: str = ""
+    atleast: str = ""
+    menu: bool = False
+    parent: str = ""
+    type: str = "github"
+    repo: str = ""
+    path: str = ""
+    url: str = ""
+
+
+OPTIONS = {}
+OPT_ORDER = []
+
+
+# --------------------------------------------------------------------------
+# 外部命令 / 通知
+# --------------------------------------------------------------------------
+
+def run(cmd, timeout=None):
+    """跑外部命令，stdout/stderr 一律收进管道，不往终端糊。"""
+    argv = [os.fspath(c) for c in cmd]
+    try:
+        return subprocess.run(
+            argv,
+            stdin=DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(argv, 127, b"", b"")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, b"", b"")
+    except OSError as exc:
+        return subprocess.CompletedProcess(argv, 126, b"", str(exc).encode())
+
+
+def run_out(cmd, timeout=None):
+    return run(cmd, timeout=timeout).stdout.decode("utf-8", "replace")
+
+
+def which(name):
+    return shutil.which(name) is not None
+
+
+def notify_wall(summary, body="", icon=""):
+    cmd = [
+        "notify-send",
+        "-a",
+        "壁纸",
+        "-h",
+        "string:x-canonical-private-synchronous:wallpaper",
+        "-t",
+        "2500",
+    ]
+    if icon:
+        cmd += ["-i", icon]
+    cmd.append(summary)
+    if body:
+        cmd.append(body)
+    run(cmd)
+
+
+def notify_critical(summary, body):
+    run(
+        [
+            "notify-send",
+            "-a",
+            "壁纸",
+            "-u",
+            "critical",
+            "-h",
+            "string:x-canonical-private-synchronous:wallpaper",
+            summary,
+            body,
+        ]
+    )
+
+
+def die(message):
+    notify_critical("壁纸出错了", message)
+    sys.stderr.write(message + "\n")
+    sys.exit(1)
+
+
+def uri_encode(value):
+    """等价于 jq 的 @uri。"""
+    return urllib.parse.quote(value, safe="")
+
+
+# --------------------------------------------------------------------------
+# 配置
+# --------------------------------------------------------------------------
+
+def config_path():
+    override = os.environ.get("BW_CONFIG")
+    if override:
+        return override
+    base = os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+        "background-select",
+    )
+    for name in ("config.yaml", "config.yml", "config.json"):
+        candidate = os.path.join(base, name)
+        if os.path.isfile(candidate):
+            return candidate
+    return os.path.join(base, "config.yaml")
+
+
+def _as_str(value, default=""):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value).strip()
+
+
+def _as_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "on", "1")
+    return bool(value)
+
+
+def _tag_list(value):
+    """把 tags 统一摊成词列表（bash 版是先 join 再按空白切）。"""
+    if not value:
+        return []
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out = []
+    for item in items:
+        out += _as_str(item).split()
+    return [tag for tag in out if tag]
+
+
+def _str_list(value):
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [_as_str(item) for item in value if _as_str(item)]
+
+
+def load_config():
+    global GLOBAL_TAGS, GLOBAL_CAT, GLOBAL_SORT
+    global MIN_RES, RATIO, PURITY, ONLINE_SOURCES, UBUNTU_DEBS
+
+    path = config_path()
+    if not os.path.isfile(path):
+        return False
+
+    try:
+        if path.lower().endswith(".json"):
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        else:
+            if yaml is None:
+                raise RuntimeError("缺少 PyYAML")
+            with open(path, encoding="utf-8") as handle:
+                data = yaml.safe_load(handle)
+    except Exception as exc:  # 解析失败：通知 + 退回默认四项
+        sys.stderr.write("配置解析失败: %s\n%s\n" % (path, exc))
+        notify_critical("配置读不了", "config.yaml 缩进或语法有误")
+        return False
+
+    if not isinstance(data, dict):
+        return False
+    raw_options = data.get("options")
+    if not isinstance(raw_options, dict) or not raw_options:
+        return False
+
+    OPTIONS.clear()
+    OPT_ORDER.clear()
+
+    for key, value in raw_options.items():
+        if not isinstance(value, dict):
+            value = {}
+        option = Option(
+            key=str(key),
+            kind=_as_str(value.get("kind"), "wallhaven") or "wallhaven",
+            label=_as_str(value.get("label"), str(key)) or str(key),
+            tags=_tag_list(value.get("tags")),
+            categories=_as_str(value.get("categories")),
+            sort=_as_str(value.get("sort")),
+            atleast=_as_str(value.get("atleast")),
+            menu=_as_bool(value.get("menu")),
+        )
+        OPTIONS[option.key] = option
+        OPT_ORDER.append(option.key)
+
+    # kind: source 下面的 sources 段，注册成 gallery 选项
+    for key, value in raw_options.items():
+        if not isinstance(value, dict):
+            continue
+        if _as_str(value.get("kind"), "wallhaven") != "source":
+            continue
+        sources = value.get("sources")
+        if not isinstance(sources, dict):
+            continue
+        for skey, svalue in sources.items():
+            if not isinstance(svalue, dict):
+                svalue = {}
+            skey = str(skey)
+            if not skey or skey in OPTIONS:  # 重名的不覆盖已有选项
+                continue
+            option = Option(
+                key=skey,
+                kind="gallery",
+                label=_as_str(svalue.get("label"), skey) or skey,
+                menu=_as_bool(svalue.get("menu")),
+                parent=str(key),
+                type=_as_str(svalue.get("type"), "github") or "github",
+                repo=_as_str(svalue.get("repo")),
+                path=_as_str(svalue.get("path")),
+                url=_as_str(svalue.get("url")),
+            )
+            OPTIONS[skey] = option
+            OPT_ORDER.append(skey)
+
+    glob = data.get("global")
+    if not isinstance(glob, dict):
+        glob = {}
+
+    endpoints = glob.get("endpoints")
+    if isinstance(endpoints, dict):
+        for key, value in endpoints.items():
+            key = str(key)
+            if key in ENDPOINTS and _as_str(value):
+                ENDPOINTS[key] = _as_str(value)
+
+    GLOBAL_TAGS = _tag_list(glob.get("tags"))
+    value = _as_str(glob.get("categories"))
+    if value:
+        GLOBAL_CAT = value
+    value = _as_str(glob.get("sort"))
+    if value:
+        GLOBAL_SORT = value
+    value = _as_str(glob.get("min_resolution"))
+    if value:
+        MIN_RES = value
+    value = _as_str(glob.get("ratio"))
+    if value:
+        RATIO = value
+    value = _as_str(glob.get("purity"))
+    if value:
+        PURITY = value
+
+    ONLINE_SOURCES = _str_list(glob.get("online_sources"))
+    UBUNTU_DEBS = _str_list(glob.get("ubuntu_debs"))
+    return True
+
+
+def load_fallback():
+    """配置缺失/坏掉时的保底四项，跟 bash 版一样。"""
+    OPTIONS.clear()
+    OPT_ORDER.clear()
+    for key, kind, label in (
+        ("local", "local", "本地壁纸"),
+        ("online", "online", "在线随机动漫"),
+        ("source", "source", "指定来源"),
+        ("search", "search", "关键词搜索"),
+    ):
+        OPTIONS[key] = Option(key=key, kind=kind, label=label, menu=True)
+        OPT_ORDER.append(key)
+
+
+def init_settings():
+    global MIN_RES, RATIO, PURITY, ONLINE_SOURCES, UBUNTU_DEBS
+
+    if not load_config():
+        load_fallback()
+
+    # 环境变量优先级高于配置文件
+    MIN_RES = env_str("BW_MIN_RES", MIN_RES)
+    RATIO = env_str("BW_RATIO", RATIO)
+    PURITY = env_str("BW_PURITY", PURITY)
+
+    if not ONLINE_SOURCES:
+        ONLINE_SOURCES = list(DEFAULT_ONLINE_SOURCES)
+    if not UBUNTU_DEBS:
+        UBUNTU_DEBS = list(DEFAULT_UBUNTU_DEBS)
+
+    mirror = os.environ.get("BW_UBUNTU_MIRROR")
+    if mirror:
+        ENDPOINTS["ubuntu_mirror"] = mirror
+
+
+# --------------------------------------------------------------------------
+# 输入法（fuzzel / waypaper 里只留英文键盘）
+# --------------------------------------------------------------------------
+
+def im_state():
+    return run_out(["fcitx5-remote", "-n"]).strip()
+
+
+def im_english():
+    run(["fcitx5-remote", "-s", "keyboard-us"])
+
+
+def im_restore(name):
+    if name and name != "keyboard-us":
+        run(["fcitx5-remote", "-s", name])
+
+
+# --------------------------------------------------------------------------
+# 图片元信息 / 清理
+# --------------------------------------------------------------------------
+
+def identify_width(path):
+    proc = run(["identify", "-ping", "-format", "%w", path])
+    if proc.returncode != 0:
+        return 0
+    try:
+        return int(proc.stdout.decode("utf-8", "replace").strip())
+    except ValueError:
+        return 0
+
+
+def identify_dim(path):
+    proc = run(["identify", "-ping", "-format", "%wx%h", path])
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def mime_type(path):
+    proc = run(["file", "-b", "--mime-type", path])
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def ext_of_mime(path):
+    return {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/jxl": "jxl",
+        "image/svg+xml": "svg",
+    }.get(mime_type(path), "img")
+
+
+def prune(directory, keep):
+    """按修改时间保留最近 keep 个文件。"""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    entries = []
+    for name in names:
+        path = os.path.join(directory, name)
+        try:
+            entries.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0], reverse=True)
+    for _, path in entries[keep:]:
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                continue
+            os.remove(path)
+        except OSError:
+            continue
+
+
+def pick_best_files(paths):
+    """从候选里挑分辨率最高的（并列取文件更大的），没挑到返回空串。"""
+    best = ""
+    best_width = 0
+    best_size = 0
+    for path in paths:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        if size <= 20480:
+            continue
+        if not mime_type(path).startswith("image/"):
+            continue
+        width = identify_width(path)
+        if width > best_width or (width == best_width and size > best_size):
+            best, best_width, best_size = path, width, size
+    return best
+
+
+def pick_one(items):
+    items = [item for item in items if item]
+    return random.choice(items) if items else ""
+
+
+# --------------------------------------------------------------------------
+# 应用壁纸 / 放大
+# --------------------------------------------------------------------------
+
+def _fork_background(func, *args):
+    """把收尾动作丢进独立进程，脚本退出后它照跑（等价 bash 的 & 子 shell）。"""
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        pid = os.fork()
+    except OSError:
+        return
+    if pid:
+        return
+    try:
+        os.setsid()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        if devnull > 2:
+            os.close(devnull)
+        func(*args)
+    except BaseException:
+        pass
+    finally:
+        os._exit(0)
+
+
+def post_process(image, prune_dir, keep):
+    matugen = os.path.join(HOME, ".config", "scripts", "matugen-update.sh")
+    blur = os.path.join(HOME, ".config", "scripts", "niri_set_overview_blur_dark_bg.sh")
+    if os.access(matugen, os.X_OK):
+        run([matugen, image])
+    time.sleep(0.8)
+    if os.access(blur, os.X_OK):
+        run([blur])
+    run(["pkill", "-SIGUSR1", "kitty"])
+    if prune_dir:
+        prune(prune_dir, keep)
+
+
+def apply_image(image, prune_dir="", keep=0, note=""):
+    proc = run(
+        [
+            "awww",
+            "img",
+            image,
+            "--transition-duration",
+            "2",
+            "--transition-type",
+            "center",
+            "--transition-fps",
+            "60",
+        ]
+    )
+    if proc.returncode != 0:
+        die("应用壁纸失败")
+
+    _fork_background(post_process, image, prune_dir, keep)
+
+    dim = identify_dim(image)
+    body = os.path.basename(image)
+    if dim:
+        body += " · " + dim
+    if note:
+        body += " · " + note
+    notify_wall("壁纸已换", body, image)
+
+
+def spawn_upscale(image, width):
+    if UPSCALE_MODE == "off":
+        return
+    try:
+        threshold = int(str(UPSCALE_THRESHOLD).strip())
+    except ValueError:
+        return
+    if width <= 0 or width >= threshold:
+        return
+    try:
+        subprocess.Popen(
+            ["setsid", "-f", SCRIPT, "--upscale", image, str(width)],
+            stdin=DEVNULL,
+            stdout=DEVNULL,
+            stderr=DEVNULL,
+        )
+    except OSError:
+        return
+
+
+def finish_image(image, cand_dir, keep_dir, keep, note):
+    """统一收尾：清候选 → 上墙 → 后台放大。"""
+    if cand_dir:
+        try:
+            names = os.listdir(cand_dir)
+        except OSError:
+            names = []
+        for name in names:
+            if not name.startswith(".cand-"):
+                continue
+            path = os.path.join(cand_dir, name)
+            if path == image:
+                continue
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    apply_image(image, keep_dir, keep, note)
+    spawn_upscale(image, identify_width(image))
+
+
+def upscale_bg(source, width):
+    """--upscale 的实现：放大了再上一次墙。"""
+    try:
+        width_int = int(str(width).strip())
+    except ValueError:
+        width_int = 0
+    try:
+        threshold = int(str(UPSCALE_THRESHOLD).strip())
+    except ValueError:
+        threshold = 0
+    if not (0 < width_int < threshold):
+        return
+    if UPSCALE_MODE == "off":
+        return
+
+    base = os.path.basename(source)
+    stem = source[: -len(base)] + base.rsplit(".", 1)[0] if "." in base else source
+    target = stem + ".up2x.png"
+
+    if UPSCALE_MODE == "fast":
+        if not which("magick"):
+            return
+        notify_wall("顺便放大一下", "%dpx 宽，快速模式处理中" % width_int)
+        proc = run(
+            [
+                "magick",
+                source,
+                "-filter",
+                "Lanczos",
+                "-resize",
+                "200%",
+                "-unsharp",
+                "0x0.6",
+                target,
+            ]
+        )
+        if proc.returncode != 0:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            return
+    else:
+        if not which("waifu2x-ncnn-vulkan"):
+            return
+        notify_wall("顺便放大一下", "%dpx 宽，waifu2x 处理中" % width_int)
+        proc = run(
+            [
+                "nice",
+                "-n",
+                "10",
+                "waifu2x-ncnn-vulkan",
+                "-i",
+                source,
+                "-o",
+                target,
+                "-n",
+                "1",
+                "-s",
+                "2",
+                "-t",
+                "0",
+            ]
+        )
+        if proc.returncode != 0:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            return
+
+    try:
+        if os.path.getsize(target) <= 0:
+            return
+    except OSError:
+        return
+
+    run(
+        [
+            "awww",
+            "img",
+            target,
+            "--transition-duration",
+            "1",
+            "--transition-type",
+            "fade",
+            "--transition-fps",
+            "60",
+        ]
+    )
+
+
+# --------------------------------------------------------------------------
+# wallhaven
+# --------------------------------------------------------------------------
+
+def doh_ip(host):
+    proc = run(
+        [
+            "curl",
+            "-s",
+            "-m",
+            "8",
+            "-H",
+            "accept: application/dns-json",
+            "https://cloudflare-dns.com/dns-query?name=%s&type=A" % host,
+        ]
+    )
+    payload = _json_load(proc.stdout)
+    if not isinstance(payload, dict):
+        return ""
+    for answer in payload.get("Answer") or []:
+        if isinstance(answer, dict) and answer.get("type") == 1 and answer.get("data"):
+            return str(answer["data"])
+    return ""
+
+
+def resolve_hosts():
+    global RESOLVE_API, RESOLVE_CDN
+    if RESOLVE_API and RESOLVE_CDN:
+        return
+    api_ip = doh_ip(API_HOST)
+    if not api_ip:
+        die("DNS 解析失败")
+    cdn_ip = doh_ip(CDN_HOST) or api_ip
+    RESOLVE_API = ["--resolve", "%s:443:%s" % (API_HOST, api_ip)]
+    RESOLVE_CDN = ["--resolve", "%s:443:%s" % (CDN_HOST, cdn_ip)]
+
+
+def _json_load(raw):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def _json_list(raw):
+    payload = _json_load(raw)
+    return payload if isinstance(payload, list) else []
+
+
+def eff_tags(key="", extra=""):
+    """关键词在前，选项自带 tag 其次，最后全局 tag；去重保留先出现的。"""
+    tokens = []
+    if extra:
+        tokens += extra.split()
+    option = OPTIONS.get(key) if key else None
+    if option:
+        tokens += option.tags
+    tokens += GLOBAL_TAGS
+    seen = set()
+    out = []
+    for token in tokens:
+        if not token or token in seen:
+            continue
+        seen.add(token)
+        out.append(token)
+    return " ".join(out)
+
+
+def wh_query(key="", extra=""):
+    tags = eff_tags(key, extra)
+    category = GLOBAL_CAT
+    option = OPTIONS.get(key) if key else None
+    if option and option.categories:
+        category = option.categories
+    query = "categories=%s" % category
+    if tags:
+        query += "&q=" + uri_encode(tags)
+    return query
+
+
+def fetch_apply(query, key=""):
+    resolution = MIN_RES
+    sort = GLOBAL_SORT
+    option = OPTIONS.get(key) if key else None
+    if option:
+        if option.atleast:
+            resolution = option.atleast
+        if option.sort:
+            sort = option.sort
+
+    if "random" in sort:
+        sort = "sorting=random&seed=%d" % random.randint(10000000, 99999999)
+
+    base = (
+        "https://%s/api/v1/search?%s&purity=%s&atleast=%s&ratios=%s"
+        % (API_HOST, query, PURITY, resolution, RATIO)
+    )
+
+    proc = run(["curl", "-s", "-m", "25"] + RESOLVE_API + ["%s&%s" % (base, sort)])
+    body = proc.stdout
+    if not body:
+        die("接口无响应")
+    payload = _json_load(body)
+    if not isinstance(payload, dict):
+        die("接口返回异常")
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+
+    # 按收藏数排序时页码固定，随机翻一页换换花样
+    if "favorites" in sort:
+        last = meta.get("last_page")
+        if isinstance(last, int) and not isinstance(last, bool) and last > 1:
+            page = random.randint(1, last)
+            proc = run(
+                ["curl", "-s", "-m", "25"]
+                + RESOLVE_API
+                + ["%s&%s&page=%d" % (base, sort, page)]
+            )
+            body = proc.stdout
+            if not body:
+                die("接口无响应")
+            payload = _json_load(body)
+            if not isinstance(payload, dict):
+                die("接口返回异常")
+            meta = payload.get("meta")
+            if not isinstance(meta, dict):
+                meta = {}
+
+    total = meta.get("total", 0)
+    if not isinstance(total, int) or isinstance(total, bool):
+        die("接口返回异常")
+    if total <= 0:
+        die("没搜到符合条件的图")
+
+    # 同一页里挑分辨率最高的那张
+    best = None
+    best_width = -1
+    for item in payload.get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        resolution_text = item.get("resolution")
+        if not resolution_text:
+            continue
+        try:
+            width = int(str(resolution_text).split("x")[0])
+        except ValueError:
+            continue
+        if width >= best_width:
+            best, best_width = item, width
+    if not best:
+        die("解析图片地址失败")
+
+    url = str(best.get("path") or "")
+    image_id = str(best.get("id") or "")
+    if not url or not image_id:
+        die("解析图片地址失败")
+
+    tail = url.rsplit("/", 1)[-1]
+    ext = tail.rsplit(".", 1)[-1] if "." in tail else "img"
+    if not re.fullmatch(r"[A-Za-z0-9]{1,5}", ext):
+        ext = "img"
+    os.makedirs(SAVE_DIR, exist_ok=True)
+    out = os.path.join(SAVE_DIR, "wallhaven-%s.%s" % (image_id, ext))
+
+    if not os.path.exists(out):
+        proc = run(["curl", "-sL", "-m", "120"] + RESOLVE_CDN + ["-o", out, url])
+        if proc.returncode != 0:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            die("下载失败")
+        if not mime_type(out).startswith("image/"):
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            die("下回来的不是图片")
+
+    finish_image(out, "", SAVE_DIR, KEEP, "候选中 %d 张" % total)
+
+
+# --------------------------------------------------------------------------
+# 在线随机 / 官方图库
+# --------------------------------------------------------------------------
+
+def fetch_candidates(urls, directory, ua=""):
+    """并行抓一批候选，结果落在 <dir>/.cand-N。"""
+    procs = []
+    paths = []
+    for index, url in enumerate(urls, 1):
+        path = os.path.join(directory, ".cand-%d" % index)
+        cmd = ["curl", "-sL"]
+        if ua:
+            cmd += ["-A", ua]
+        cmd += ["--connect-timeout", "10", "-m", "120", "-o", path, url]
+        try:
+            procs.append(
+                subprocess.Popen(cmd, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+            )
+        except OSError:
+            continue
+        paths.append(path)
+    for proc in procs:
+        try:
+            proc.wait()
+        except OSError:
+            pass
+    return paths
+
+
+def online_pick():
+    os.makedirs(ONLINE_DIR, exist_ok=True)
+    sources = ONLINE_SOURCES or DEFAULT_ONLINE_SOURCES
+    urls = [sources[index % len(sources)] for index in range(ONLINE_TRIES)]
+
+    candidates = fetch_candidates(urls, ONLINE_DIR, BROWSER_UA)
+    best = pick_best_files(candidates)
+    if not best:
+        die("在线源全部失败")
+    ext = ext_of_mime(best)
+    out = os.path.join(ONLINE_DIR, "wall_%d.%s" % (int(time.time()), ext))
+    os.replace(best, out)
+    finish_image(out, ONLINE_DIR, ONLINE_DIR, ONLINE_KEEP, "在线随机")
+
+
+def gh_urls(url, pattern):
+    proc = run(["curl", "-s", "-m", "20", url])
+    out = []
+    for entry in _json_list(proc.stdout):
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or not re.search(pattern, name, re.I):
+            continue
+        if entry.get("download_url"):
+            out.append(str(entry["download_url"]))
+    return out
+
+
+def gallery_url(source):
+    """给某个图库来源抽一个图片直链；拿不到返回空串。"""
+    option = OPTIONS.get(source)
+    if option is None:
+        return ""
+    kind = option.type or "github"
+
+    if kind == "direct":
+        return option.url
+
+    if kind == "github":
+        if not option.repo:
+            return ""
+        return pick_one(
+            gh_urls(
+                "%s/%s/contents/%s"
+                % (ENDPOINTS["github"], option.repo, option.path),
+                r"\.(jpe?g|png|webp)$",
+            )
+        )
+
+    if kind in ("kdestore", "kde_store"):
+        page = random.randint(1, 30)
+        proc = run(
+            [
+                "curl",
+                "-s",
+                "-m",
+                "25",
+                "%s&page=%d&format=json" % (ENDPOINTS["kdestore_api"], page),
+            ]
+        )
+        payload = _json_load(proc.stdout)
+        if not isinstance(payload, dict):
+            return ""
+        entries = payload.get("data")
+        if not isinstance(entries, list):
+            return ""
+        links = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("downloadname1") or "").lower()
+            link = entry.get("downloadlink1")
+            if link and name.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                links.append(str(link))
+        return pick_one(links)
+
+    if kind == "gnome":
+        proc = run(["curl", "-s", "-m", "20", ENDPOINTS["gnome_api"]])
+        names = []
+        for entry in _json_list(proc.stdout):
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if isinstance(name, str) and re.search(
+                r"-d\.(jxl|svg|png|jpe?g|webp)$", name, re.I
+            ):
+                names.append(ENDPOINTS["gnome_base"] + name)
+        return pick_one(names)
+
+    if kind == "kde":
+        proc = run(["curl", "-s", "-m", "20", "%s?per_page=100" % ENDPOINTS["kde_api"]])
+        dirs = []
+        for entry in _json_list(proc.stdout):
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if entry.get("type") == "tree" and isinstance(name, str) and name:
+                dirs.append(name)
+        directory = pick_one(dirs)
+        if not directory:
+            return ""
+        proc = run(
+            [
+                "curl",
+                "-s",
+                "-m",
+                "20",
+                "%s?path=%s/contents/images&per_page=20"
+                % (ENDPOINTS["kde_api"], directory),
+            ]
+        )
+        files = []
+        for entry in _json_list(proc.stdout):
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if isinstance(name, str) and re.search(
+                r"\.(jxl|png|jpe?g|webp)$", name, re.I
+            ):
+                files.append(name)
+        filename = pick_one(files)
+        if not filename:
+            return ""
+        return "%s/%s/contents/images/%s" % (
+            ENDPOINTS["kde_base"],
+            directory,
+            filename,
+        )
+
+    return ""
+
+
+def gallery_pick(source):
+    option = OPTIONS.get(source) or Option(key=source)
+
+    # Ubuntu 的图打包在 deb 里，本地缓存后直接拉起 waypaper 挑
+    if option.type == "ubuntu":
+        ubuntu_pick()
+        return
+
+    urls = []
+    for _ in range(GALLERY_TRIES):
+        url = gallery_url(source)
+        if url:
+            urls.append(url)
+    if not urls:
+        die("拿不到 %s 的图" % source)
+    os.makedirs(GALLERY_DIR, exist_ok=True)
+
+    # gitlab 对浏览器 UA 返回 406，只有 direct 类型才伪装
+    ua = BROWSER_UA if option.type == "direct" else ""
+    candidates = fetch_candidates(urls, GALLERY_DIR, ua)
+    best = pick_best_files(candidates)
+    if not best:
+        die("下回来的不是图片")
+    ext = ext_of_mime(best)
+    out = os.path.join(GALLERY_DIR, "%s-%d.%s" % (source, int(time.time()), ext))
+    os.replace(best, out)
+
+    if ext == "jxl":
+        if not which("djxl"):
+            die("没有 djxl，装 libjxl")
+        target = out[: -len(".jxl")] + ".png"
+        if run(["djxl", out, target]).returncode != 0:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            die("jxl 转换失败")
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        out = target
+    elif ext == "svg":
+        if not which("rsvg-convert"):
+            die("没有 rsvg-convert，装 librsvg")
+        target = out[: -len(".svg")] + ".png"
+        proc = run(["rsvg-convert", "-w", "3840", "-h", "2160", out, "-o", target])
+        if proc.returncode != 0:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            die("svg 转换失败")
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        out = target
+
+    finish_image(out, GALLERY_DIR, GALLERY_DIR, GALLERY_KEEP, option.label or source)
+
+
+# --------------------------------------------------------------------------
+# Ubuntu deb 缓存
+# --------------------------------------------------------------------------
+
+def ubuntu_flatten(cache):
+    """把包里的图摊平到 flat/，waypaper 不递归子目录。"""
+    flat = os.path.join(cache, "flat")
+    os.makedirs(flat, exist_ok=True)
+    found = []
+    for root, dirs, files in os.walk(cache):
+        if root == cache:
+            dirs[:] = [name for name in dirs if name != "flat"]
+        for name in files:
+            if name.lower().endswith((".jpg", ".jpeg", ".png")):
+                found.append(os.path.join(root, name))
+    found.sort()
+    for index, path in enumerate(found, 1):
+        link = os.path.join(flat, "%03d-%s" % (index, os.path.basename(path)))
+        try:
+            if os.path.islink(link) or os.path.exists(link):
+                os.remove(link)
+            os.symlink(os.path.abspath(path), link)
+        except OSError:
+            continue
+
+
+def ubuntu_cache():
+    cache = os.path.join(GALLERY_DIR, ".cache-ubuntu")
+    flat = os.path.join(cache, "flat")
+    os.makedirs(cache, exist_ok=True)
+    os.makedirs(flat, exist_ok=True)
+
+    debs = UBUNTU_DEBS or DEFAULT_UBUNTU_DEBS
+    need = any(
+        not os.path.isdir(os.path.join(cache, deb.split("_")[0])) for deb in debs
+    )
+
+    if need:
+        notify_wall("下载 Ubuntu 壁纸包", "第一次用，几十 MB")
+        for deb in debs:
+            package = os.path.join(cache, deb.split("_")[0])
+            if os.path.isdir(package):
+                continue
+            os.makedirs(package, exist_ok=True)
+            pkg = os.path.join(package, "pkg.deb")
+            proc = run(
+                [
+                    "curl",
+                    "-sL",
+                    "-m",
+                    "600",
+                    "-o",
+                    pkg,
+                    "%s/%s" % (ENDPOINTS["ubuntu_mirror"], deb),
+                ]
+            )
+            if proc.returncode != 0:
+                shutil.rmtree(package, ignore_errors=True)
+                continue
+
+            proc = run(["ar", "t", pkg])
+            member = ""
+            for line in proc.stdout.decode("utf-8", "replace").splitlines():
+                if line.startswith("data.tar"):
+                    member = line
+                    break
+            if not member:
+                shutil.rmtree(package, ignore_errors=True)
+                continue
+
+            data_tar = os.path.join(package, "data.tar")
+            try:
+                with open(data_tar, "wb") as handle:
+                    extracted = subprocess.run(
+                        ["ar", "p", "pkg.deb", member],
+                        cwd=package,
+                        stdin=DEVNULL,
+                        stdout=handle,
+                        stderr=DEVNULL,
+                    )
+            except OSError:
+                shutil.rmtree(package, ignore_errors=True)
+                continue
+            if extracted.returncode != 0:
+                shutil.rmtree(package, ignore_errors=True)
+                continue
+
+            if member.endswith(".xz"):
+                cmd = ["tar", "xJf", data_tar, "-C", package]
+            elif member.endswith(".zst"):
+                cmd = ["tar", "--zstd", "-xf", data_tar, "-C", package]
+            elif member.endswith(".gz"):
+                cmd = ["tar", "xzf", data_tar, "-C", package]
+            else:
+                cmd = ["tar", "xf", data_tar, "-C", package]
+            if run(cmd).returncode != 0:
+                shutil.rmtree(package, ignore_errors=True)
+                continue
+
+            for path in (pkg, data_tar):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    ubuntu_flatten(cache)
+    try:
+        entries = [name for name in os.listdir(flat) if not name.startswith(".")]
+    except OSError:
+        entries = []
+    return flat if entries else ""
+
+
+def ubuntu_pick():
+    flat = ubuntu_cache()
+    if not flat:
+        die("Ubuntu 壁纸包下载失败")
+    waypaper_pick(flat)
+
+
+# --------------------------------------------------------------------------
+# waypaper / 当前壁纸
+# --------------------------------------------------------------------------
+
+def current_wallpaper():
+    for line in run_out(["awww", "query"]).splitlines():
+        match = re.search(r"currently displaying: image:\s*(.+)$", line)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def waypaper_config_for(folder):
+    """生成一份临时 waypaper 配置，folder 指向给定目录。"""
+    base = os.path.join(HOME, ".config", "waypaper", "config.ini")
+    tmp_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    out = os.path.join(tmp_dir, "bgselect-waypaper.ini")
+    lines = []
+    if os.path.exists(base):
+        try:
+            with open(base, "r", encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+        except OSError:
+            lines = []
+    kept = [line for line in lines if not line.startswith("folder =")]
+    keep_final = [line for line in kept if not line.startswith("wallpaper =")]
+    data = []
+    inserted = False
+    for line in keep_final:
+        data.append(line)
+        if not inserted and line.strip().startswith("backend"):
+            data.append("folder = " + folder)
+            inserted = True
+    if not inserted:
+        data.append("folder = " + folder)
+    try:
+        with open(out, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(data) + "\n")
+    except OSError:
+        return base
+    return out
+
+
+def waypaper_pick(folder=""):
+    """打开 waypaper，壁纸一变就把窗口关掉。"""
+    im = im_state()
+    before = current_wallpaper()
+    cmd = ["waypaper"]
+    cfg_path = os.path.join(HOME, ".config", "waypaper", "config.ini")
+    cfg_backup = None
+    if folder:
+        # waypaper 会把 --folder 写回主配置，先备份，用完还原，免得污染本地池
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as handle:
+                cfg_backup = handle.read()
+        except OSError:
+            cfg_backup = None
+        cmd += ["--folder", folder]
+    try:
+        proc = subprocess.Popen(cmd, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+    except OSError:
+        im_restore(im)
+        die("找不到 waypaper")
+
+    try:
+        while proc.poll() is None:
+            time.sleep(0.4)
+            after = current_wallpaper()
+            if after and after != before:
+                time.sleep(0.3)
+                proc.terminate()
+                break
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        im_restore(im)
+        if cfg_backup is not None:
+            try:
+                with open(cfg_path, "w", encoding="utf-8") as handle:
+                    handle.write(cfg_backup)
+            except OSError:
+                pass
+
+
+def save_current():
+    def trash_file(path):
+        for cmd in (["gio", "trash", path], ["trash-put", path]):
+            try:
+                if subprocess.run(cmd, stdin=DEVNULL, stdout=DEVNULL,
+                                  stderr=DEVNULL).returncode == 0:
+                    return True
+            except OSError:
+                continue
+        try:
+            os.remove(path)
+            return True
+        except OSError:
+            return False
+
+    current = current_wallpaper()
+    if not current or not os.path.isfile(current):
+        die("拿不到当前壁纸")
+    name = os.path.basename(current)
+    # 当前就是本地收藏，再按一次 e 就取消收藏
+    if os.path.dirname(current) == LOCAL_DIR and name.startswith("local-"):
+        if trash_file(current):
+            notify_wall("已取消收藏", name)
+        else:
+            notify_wall("取消不了", "删除 %s 失败" % name)
+        return
+    if os.path.dirname(current) == LOCAL_DIR:
+        notify_wall("不用存", "这张已经在本地了")
+        return
+    ext = name.rsplit(".", 1)[-1] if "." in name else "img"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = os.path.join(LOCAL_DIR, "local-%s.%s" % (stamp, ext))
+    try:
+        shutil.copy2(current, target)
+    except OSError:
+        die("复制失败")
+    notify_wall("已存到本地", os.path.basename(target))
+
+
+# --------------------------------------------------------------------------
+# fuzzel 菜单
+# --------------------------------------------------------------------------
+
+def fuzzel(args, feed=""):
+    argv = ["fuzzel"] + args
+    try:
+        proc = subprocess.run(
+            argv,
+            input=feed.encode(),
+            stdout=subprocess.PIPE,
+            stderr=DEVNULL,
+        )
+    except FileNotFoundError:
+        die("找不到 fuzzel")
+    except OSError:
+        return 1, ""
+    return proc.returncode, proc.stdout.decode("utf-8", "replace").rstrip("\n")
+
+
+def menu():
+    im = im_state()
+    im_english()
+    lines = []
+    for key in OPT_ORDER:
+        option = OPTIONS[key]
+        if not option.menu:
+            continue
+        lines.append("%s\t%s  · %s" % (key, option.label, key))
+    feed = "".join(line + "\n" for line in lines)
+    returncode, selection = fuzzel(
+        [
+            "--dmenu",
+            "--with-nth=2",
+            "--accept-nth=1",
+            "--no-sort",
+            "--prompt",
+            "壁纸 ",
+            "--placeholder",
+            "选一个，或直接输入关键词",
+            "--mesg",
+            "j/k 移动 · enter 选定 · e 存到本地 · f 搜索",
+            "--width",
+            "42",
+            "--lines",
+            "16",
+            "--override=key-bindings.prev=Up k Control+k",
+            "--override=key-bindings.next=Down j Control+j",
+            "--override=key-bindings.custom-1=e",
+            "--override=key-bindings.custom-2=f",
+        ],
+        feed,
+    )
+    im_restore(im)
+    return returncode, selection
+
+
+def source_menu():
+    galleries = [key for key in OPT_ORDER if OPTIONS[key].kind == "gallery"]
+    if not galleries:
+        die("config.yaml 里还没启用任何来源，把对应几行的 # 去掉")
+    im = im_state()
+    im_english()
+    feed = "".join(
+        "%s\t%s  · %s\n" % (key, OPTIONS[key].label, key) for key in galleries
+    )
+    returncode, selection = fuzzel(
+        [
+            "--dmenu",
+            "--with-nth=2",
+            "--accept-nth=1",
+            "--no-sort",
+            "--prompt",
+            "来源 ",
+            "--mesg",
+            "官方壁纸来源，每次随机抽一张",
+            "--width",
+            "40",
+            "--lines",
+            "9",
+            "--override=key-bindings.prev=Up k Control+k",
+            "--override=key-bindings.next=Down j Control+j",
+        ],
+        feed,
+    )
+    im_restore(im)
+    if returncode != 0 or not selection:
+        return 1
+    gallery_pick(selection.split("\t")[0])
+    return 0
+
+
+def ask_keyword():
+    im = im_state()
+    im_english()
+    returncode, keyword = fuzzel(
+        ["--dmenu", "--prompt", "关键词 ", "--width", "34", "--lines", "1"], ""
+    )
+    im_restore(im)
+    return returncode, keyword
+
+
+# --------------------------------------------------------------------------
+# 动作分发
+# --------------------------------------------------------------------------
+
+def local_pick():
+    waypaper_pick("")
+
+
+def run_option(name):
+    option = OPTIONS.get(name)
+    kind = option.kind if option else "wallhaven"
+
+    if kind == "local":
+        local_pick()
+    elif kind == "online":
+        online_pick()
+    elif kind == "source":
+        return source_menu()
+    elif kind == "search":
+        returncode, keyword = ask_keyword()
+        if returncode != 0 or not keyword:
+            return 0
+        resolve_hosts()
+        fetch_apply("q=" + uri_encode(keyword))
+    elif kind == "gallery":
+        gallery_pick(name)
+    else:
+        resolve_hosts()
+        fetch_apply(wh_query(name), name)
+    return 0
+
+
+def usage():
+    print(
+        """用法: %(prog)s [动作 | 预设名 | 关键词] [-h]
+
+  %(prog)s                  fuzzel 菜单
+  %(prog)s local            打开 waypaper 选本地壁纸
+  %(prog)s online           在线随机动漫（四源轮询，先上墙再后台放大）
+  %(prog)s source           选壁纸来源（GNOME / KDE / Fedora 等）
+  %(prog)s gnome            直接抽一张该来源的（kde/fedora/elementary/popos/opensuse/alcy）
+  %(prog)s anime            按预设取一张（见 --list）
+  %(prog)s 星空              其他词直接当关键词搜
+  %(prog)s -s "cloud sky"   显式搜索
+  %(prog)s -p 110 thing     指定 purity（100/010/001 任意组合，默认 100）
+  %(prog)s --list           列出全部预设
+  %(prog)s --url 源名       只打印一个随机图片直链，不下载
+  %(prog)s --save-current   把当前壁纸存到本地目录
+
+环境变量: BW_KEEP BW_ONLINE_KEEP BW_MIN_RES BW_RATIO BW_LOCAL_DIR
+          BW_UPSCALE=宽度阈值(默认1920)  BW_UPSCALE_MODE=quality|fast|off
+          BW_PURITY=100|010|001 等纯度组合（默认100）
+          BW_GALLERY_KEEP=官方图库保留张数（默认40）
+          BW_CONFIG=配置文件路径"""
+        % {"prog": PROG}
+    )
+
+
+def main(argv):
+    global PURITY
+
+    init_settings()
+    args = list(argv)
+
+    while args and args[0] in ("-p", "--purity"):
+        if len(args) < 2 or not args[1]:
+            die("缺 purity 值")
+        PURITY = args[1]
+        args = args[2:]
+
+    if not args:
+        returncode, selection = menu()
+        if returncode == 10:
+            save_current()
+            return 0
+        if returncode == 11:
+            keyword_rc, keyword = ask_keyword()
+            if keyword_rc != 0 or not keyword:
+                return 0
+            resolve_hosts()
+            fetch_apply("q=" + uri_encode(keyword))
+            return 0
+        if returncode != 0 or not selection:
+            return 0
+        return run_option(selection.split("\n")[0].split("\t")[0])
+
+    action = args[0]
+
+    if action in ("-h", "--help"):
+        usage()
+        return 0
+
+    if action == "--upscale":
+        if len(args) >= 2 and args[1]:
+            upscale_bg(args[1], args[2] if len(args) > 2 else "0")
+        return 0
+
+    if action == "--save-current":
+        save_current()
+        return 0
+
+    if action == "--url":
+        url = gallery_url(args[1]) if len(args) > 1 else ""
+        if url:
+            print(url)
+        return 0
+
+    if action == "--list":
+        for key in OPT_ORDER:
+            option = OPTIONS[key]
+            suffix = "  (菜单)" if option.menu else ""
+            print("%-11s %-6s %s%s" % (key, option.kind, option.label, suffix))
+        return 0
+
+    if action in ("-s", "--search"):
+        keyword = args[1] if len(args) > 1 else ""
+        if not keyword:
+            keyword_rc, keyword = ask_keyword()
+            if keyword_rc != 0 or not keyword:
+                return 0
+        resolve_hosts()
+        fetch_apply("q=" + uri_encode(keyword))
+        return 0
+
+    name = "anime" if action == "anigirl" else action
+    if name in OPTIONS:
+        return run_option(name)
+    else:
+        resolve_hosts()
+        fetch_apply(wh_query("", action))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
