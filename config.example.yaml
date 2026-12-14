@@ -10,6 +10,7 @@ global:
   min_resolution: 2560x1440
   ratio: 16x9
   sort: sorting=random    # 也可以写 sorting=favorites&order=desc
+  search_candidates: 9    # 搜索使用 -l/--list 时展示的候选缩略图数量
 
   # online 轮询的随机图接口，想加源就往这里加一行
   online_sources:

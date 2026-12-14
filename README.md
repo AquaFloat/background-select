@@ -55,6 +55,7 @@ global:
   min_resolution: 2560x1440
   ratio: 16x9
   sort: sorting=random
+  search_candidates: 9 # -l/--list 展示的搜索候选数量
   online_sources: # online 轮询的随机图接口
     - https://rimg.zhuqiy.top/api/random?type=pc
   endpoints: # 官方源用到的接口，换镜像改这里
@@ -94,9 +95,10 @@ background-select source         # 从官方源里选一个
 background-select anime          # wallhaven 预设
 background-select landscape      # 其他预设同理
 background-select "pixel art"    # 不是预设名就当关键词搜
-background-select -s "cloud sky" # 显式搜索
-background-select -p 110 thing   # 指定 purity
-background-select --list         # 列出所有选项
+background-select -s "cloud sky"        # 显式搜索，自动选一张
+background-select -s "cloud --night -l" # 临时 tag + 缩略图候选
+background-select -p 110 thing          # 指定 purity
+background-select --list                # 列出所有选项
 ```
 
 菜单里：
@@ -104,6 +106,20 @@ background-select --list         # 列出所有选项
 - `j` / `k` 上下移动，回车选定
 - `e` 把当前壁纸存进本地池；当前这张本来就是本地收藏时，再按一次就是取消收藏
 - `f` 输入关键词搜索
+
+收藏文件命名为 `tag-时间-id.扩展名`，例如 `cloud-night-20261214-153000-abc123.jpg`。
+预设使用预设名作为 tag，搜索使用本次关键词、临时 tag 和全局 tag；在线随机、官方图库和 Ubuntu 也有各自来源名。
+旧的 `local-时间.扩展名` 收藏仍可正常识别和取消。
+
+搜索文字支持两个附加语法：
+
+- `--tag`：只给本次搜索追加临时 tag，例如 `cloud --night --minimal`；不会写回 YAML。
+- `-l` / `--list`：用 waypaper 展示候选缩略图（默认 9 张），选中后才下载原图并上墙；
+  不带它时仍自动挑选当前结果页中宽度最高的一张。
+
+例如 `cloud --night -l`。顶层的 `background-select --list` 仍是列出预设，
+只有搜索文字里的 `--list/-l` 表示候选图片。候选画廊使用独立的 waypaper 配置和状态，
+`backend=none`，不会先把缩略图设成壁纸，也不会修改 waypaper 主配置或执行它的 post command。
 
 ## 它做的事
 
@@ -125,6 +141,7 @@ background-select --list         # 列出所有选项
 | `BW_GALLERY_KEEP`                       | 40                                        | 官方源池保留张数           |
 | `BW_ONLINE_TRIES`                       | 4                                         | 在线候选数                 |
 | `BW_GALLERY_TRIES`                      | 3                                         | 官方源候选数               |
+| `BW_SEARCH_CANDIDATES`                  | 9                                         | 搜索候选缩略图数量         |
 | `BW_UPSCALE`                            | 1920                                      | 低于这个宽度才放大         |
 | `BW_UPSCALE_MODE`                       | `quality`                                 | `quality` / `fast` / `off` |
 | `BW_MIN_RES` / `BW_RATIO` / `BW_PURITY` |                                           | 覆盖配置里的同名项         |

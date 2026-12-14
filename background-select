@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import configparser
 import dataclasses
 import json
 import os
@@ -16,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -60,6 +62,7 @@ ONLINE_KEEP = env_int("BW_ONLINE_KEEP", 40)
 ONLINE_TRIES = env_int("BW_ONLINE_TRIES", 4)
 GALLERY_KEEP = env_int("BW_GALLERY_KEEP", 40)
 GALLERY_TRIES = env_int("BW_GALLERY_TRIES", 3)
+SEARCH_CANDIDATES = env_int("BW_SEARCH_CANDIDATES", 9)
 
 MIN_RES = env_str("BW_MIN_RES", "2560x1440")
 RATIO = env_str("BW_RATIO", "16x9")
@@ -69,6 +72,7 @@ UPSCALE_MODE = env_str("BW_UPSCALE_MODE", "quality")
 
 API_HOST = "wallhaven.cc"
 CDN_HOST = "w.wallhaven.cc"
+THUMB_HOST = "th.wallhaven.cc"
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -124,6 +128,7 @@ UBUNTU_DEBS = []
 # wallhaven API/CDN 的真实 IP（DoH 解析后缓存）
 RESOLVE_API = []
 RESOLVE_CDN = []
+RESOLVE_THUMB = []
 
 
 @dataclasses.dataclass
@@ -278,6 +283,7 @@ def _str_list(value):
 def load_config():
     global GLOBAL_TAGS, GLOBAL_CAT, GLOBAL_SORT
     global MIN_RES, RATIO, PURITY, ONLINE_SOURCES, UBUNTU_DEBS
+    global SEARCH_CANDIDATES
 
     path = config_path()
     if not os.path.isfile(path):
@@ -378,6 +384,12 @@ def load_config():
     value = _as_str(glob.get("purity"))
     if value:
         PURITY = value
+    value = _as_str(glob.get("search_candidates"))
+    if value:
+        try:
+            SEARCH_CANDIDATES = max(1, int(value))
+        except ValueError:
+            pass
 
     ONLINE_SOURCES = _str_list(glob.get("online_sources"))
     UBUNTU_DEBS = _str_list(glob.get("ubuntu_debs"))
@@ -400,6 +412,7 @@ def load_fallback():
 
 def init_settings():
     global MIN_RES, RATIO, PURITY, ONLINE_SOURCES, UBUNTU_DEBS
+    global SEARCH_CANDIDATES
 
     if not load_config():
         load_fallback()
@@ -408,6 +421,9 @@ def init_settings():
     MIN_RES = env_str("BW_MIN_RES", MIN_RES)
     RATIO = env_str("BW_RATIO", RATIO)
     PURITY = env_str("BW_PURITY", PURITY)
+    SEARCH_CANDIDATES = max(
+        1, env_int("BW_SEARCH_CANDIDATES", SEARCH_CANDIDATES)
+    )
 
     if not ONLINE_SOURCES:
         ONLINE_SOURCES = list(DEFAULT_ONLINE_SOURCES)
@@ -472,6 +488,52 @@ def ext_of_mime(path):
         "image/jxl": "jxl",
         "image/svg+xml": "svg",
     }.get(mime_type(path), "img")
+
+
+def metadata_path():
+    return os.path.join(LOCAL_DIR, ".background-select-images.json")
+
+
+def image_metadata():
+    try:
+        with open(metadata_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def remember_image(image, tag, image_id):
+    """记录收藏命名所需的来源信息；元数据失败不影响上墙。"""
+    if not tag or not image_id:
+        return
+    data = image_metadata()
+    data[os.path.abspath(image)] = {"tag": str(tag), "id": str(image_id)}
+    # 已清理的图片不再保留记录，同时限制文件无限增长。
+    data = {
+        path: value
+        for path, value in data.items()
+        if isinstance(path, str) and isinstance(value, dict) and os.path.exists(path)
+    }
+    data = dict(list(data.items())[-1000:])
+    path = metadata_path()
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(LOCAL_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def inherit_image_metadata(source, target):
+    info = image_metadata().get(os.path.abspath(source))
+    if isinstance(info, dict):
+        remember_image(target, info.get("tag", ""), info.get("id", ""))
 
 
 def prune(directory, keep):
@@ -614,8 +676,8 @@ def spawn_upscale(image, width):
         return
 
 
-def finish_image(image, cand_dir, keep_dir, keep, note):
-    """统一收尾：清候选 → 上墙 → 后台放大。"""
+def finish_image(image, cand_dir, keep_dir, keep, note, tag="", image_id=""):
+    """统一收尾：清候选 → 上墙 → 记录来源 → 后台放大。"""
     if cand_dir:
         try:
             names = os.listdir(cand_dir)
@@ -633,6 +695,7 @@ def finish_image(image, cand_dir, keep_dir, keep, note):
                 pass
 
     apply_image(image, keep_dir, keep, note)
+    remember_image(image, tag, image_id)
     spawn_upscale(image, identify_width(image))
 
 
@@ -713,7 +776,7 @@ def upscale_bg(source, width):
     except OSError:
         return
 
-    run(
+    proc = run(
         [
             "awww",
             "img",
@@ -726,6 +789,8 @@ def upscale_bg(source, width):
             "60",
         ]
     )
+    if proc.returncode == 0:
+        inherit_image_metadata(source, target)
 
 
 # --------------------------------------------------------------------------
@@ -763,6 +828,16 @@ def resolve_hosts():
     cdn_ip = doh_ip(CDN_HOST) or api_ip
     RESOLVE_API = ["--resolve", "%s:443:%s" % (API_HOST, api_ip)]
     RESOLVE_CDN = ["--resolve", "%s:443:%s" % (CDN_HOST, cdn_ip)]
+
+
+def resolve_thumbs():
+    """缩略图是另一个主机；DoH 失败时仍让 curl 走系统 DNS。"""
+    global RESOLVE_THUMB
+    if RESOLVE_THUMB:
+        return
+    thumb_ip = doh_ip(THUMB_HOST)
+    if thumb_ip:
+        RESOLVE_THUMB = ["--resolve", "%s:443:%s" % (THUMB_HOST, thumb_ip)]
 
 
 def _json_load(raw):
@@ -810,7 +885,33 @@ def wh_query(key="", extra=""):
     return query
 
 
-def fetch_apply(query, key=""):
+def parse_search(text):
+    """关键词照原样保留，--tag 是临时 tag，-l/--list 打开候选画廊。"""
+    words = []
+    tags = []
+    list_mode = False
+    for token in text.split():
+        if token in ("-l", "--list"):
+            list_mode = True
+        elif token.startswith("--") and len(token) > 2:
+            tags.append(token[2:])
+        else:
+            words.append(token)
+    if tags:
+        words += tags
+    return " ".join(words), list_mode
+
+
+def search_wallhaven(text):
+    keyword, list_mode = parse_search(text)
+    if not keyword and not list_mode:
+        return 0
+    resolve_hosts()
+    fetch_apply(wh_query("", keyword), list_mode=list_mode)
+    return 0
+
+
+def fetch_apply(query, key="", list_mode=False):
     resolution = MIN_RES
     sort = GLOBAL_SORT
     option = OPTIONS.get(key) if key else None
@@ -865,23 +966,28 @@ def fetch_apply(query, key=""):
     if total <= 0:
         die("没搜到符合条件的图")
 
-    # 同一页里挑分辨率最高的那张
-    best = None
-    best_width = -1
-    for item in payload.get("data") or []:
-        if not isinstance(item, dict):
-            continue
-        resolution_text = item.get("resolution")
-        if not resolution_text:
-            continue
-        try:
-            width = int(str(resolution_text).split("x")[0])
-        except ValueError:
-            continue
-        if width >= best_width:
-            best, best_width = item, width
-    if not best:
-        die("解析图片地址失败")
+    items = [item for item in payload.get("data") or [] if isinstance(item, dict)]
+    if list_mode:
+        # None 表示用户取消，不是接口或下载错误。
+        best = choose_search_candidate(items)
+        if best is None:
+            return
+    else:
+        # 同一页里挑分辨率最高的那张
+        best = None
+        best_width = -1
+        for item in items:
+            resolution_text = item.get("resolution")
+            if not resolution_text:
+                continue
+            try:
+                width = int(str(resolution_text).split("x")[0])
+            except ValueError:
+                continue
+            if width >= best_width:
+                best, best_width = item, width
+        if not best:
+            die("解析图片地址失败")
 
     url = str(best.get("path") or "")
     image_id = str(best.get("id") or "")
@@ -910,20 +1016,29 @@ def fetch_apply(query, key=""):
                 pass
             die("下回来的不是图片")
 
-    finish_image(out, "", SAVE_DIR, KEEP, "候选中 %d 张" % total)
+    tag = key or urllib.parse.parse_qs(query).get("q", ["wallhaven"])[0]
+    finish_image(
+        out,
+        "",
+        SAVE_DIR,
+        KEEP,
+        "候选中 %d 张" % total,
+        tag=tag or "wallhaven",
+        image_id=image_id,
+    )
 
 
 # --------------------------------------------------------------------------
 # 在线随机 / 官方图库
 # --------------------------------------------------------------------------
 
-def fetch_candidates(urls, directory, ua=""):
-    """并行抓一批候选，结果落在 <dir>/.cand-N。"""
+def fetch_files(urls, paths, ua="", curl_args=None):
+    """并行下载到指定路径，返回成功启动下载的路径。"""
     procs = []
-    paths = []
-    for index, url in enumerate(urls, 1):
-        path = os.path.join(directory, ".cand-%d" % index)
-        cmd = ["curl", "-sL"]
+    started = []
+    extra = list(curl_args or [])
+    for url, path in zip(urls, paths):
+        cmd = ["curl", "-sL"] + extra
         if ua:
             cmd += ["-A", ua]
         cmd += ["--connect-timeout", "10", "-m", "120", "-o", path, url]
@@ -933,13 +1048,139 @@ def fetch_candidates(urls, directory, ua=""):
             )
         except OSError:
             continue
-        paths.append(path)
+        started.append(path)
     for proc in procs:
         try:
             proc.wait()
         except OSError:
             pass
-    return paths
+    return started
+
+
+def fetch_candidates(urls, directory, ua=""):
+    """并行抓一批候选，结果落在 <dir>/.cand-N。"""
+    paths = [os.path.join(directory, ".cand-%d" % i) for i in range(1, len(urls) + 1)]
+    return fetch_files(urls, paths, ua)
+
+
+def choose_search_candidate(items):
+    """用独立 waypaper 画廊展示缩略图，返回用户选中的 API 项。"""
+    candidates = []
+    for item in items:
+        image_id = str(item.get("id") or "")
+        url = str(item.get("path") or "")
+        thumbs = item.get("thumbs")
+        if not isinstance(thumbs, dict):
+            thumbs = {}
+        thumb_url = str(thumbs.get("large") or thumbs.get("small") or "")
+        if image_id and url and thumb_url:
+            candidates.append((item, thumb_url))
+        if len(candidates) >= SEARCH_CANDIDATES:
+            break
+    if not candidates:
+        die("没有可展示的候选图片")
+
+    resolve_thumbs()
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or None
+    try:
+        with tempfile.TemporaryDirectory(prefix="bgselect-search-", dir=runtime_dir) as tmp:
+            image_dir = os.path.join(tmp, "candidates")
+            os.makedirs(image_dir)
+            paths = []
+            urls = []
+            for index, (item, thumb_url) in enumerate(candidates, 1):
+                image_id = re.sub(r"[^A-Za-z0-9_.-]", "_", str(item["id"]))
+                resolution = re.sub(
+                    r"[^0-9x]", "", str(item.get("resolution") or "unknown")
+                )
+                name = "%02d-%s-%s.jpg" % (index, image_id, resolution or "unknown")
+                paths.append(os.path.join(image_dir, name))
+                urls.append(thumb_url)
+
+            fetch_files(urls, paths, curl_args=RESOLVE_THUMB)
+            by_path = {}
+            for path, (item, _) in zip(paths, candidates):
+                if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+                    continue
+                if not mime_type(path).startswith("image/"):
+                    continue
+                by_path[os.path.realpath(path)] = item
+            if not by_path:
+                die("候选缩略图下载失败")
+
+            selected = waypaper_candidate_pick(image_dir, tmp)
+            return by_path.get(os.path.realpath(selected)) if selected else None
+    except OSError:
+        die("创建候选目录失败")
+
+
+def waypaper_candidate_pick(folder, tmp_dir):
+    """backend=none：只把选择写进独立 state，不让缩略图上墙。"""
+    cfg = waypaper_config_for(folder, os.path.join(tmp_dir, "config.ini"))
+    state = os.path.join(tmp_dir, "state.ini")
+    if not cfg:
+        die("生成 waypaper 配置失败")
+    im = im_state()
+    im_english()
+    cmd = [
+        "waypaper",
+        "--config-file",
+        cfg,
+        "--state-file",
+        state,
+        "--folder",
+        folder,
+        "--backend",
+        "none",
+        "--no-post-command",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+    except OSError:
+        im_restore(im)
+        die("找不到 waypaper")
+
+    selected = ""
+    try:
+        while proc.poll() is None:
+            selected = read_waypaper_selection(state, folder)
+            if selected:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                break
+            time.sleep(0.1)
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        im_restore(im)
+    return selected
+
+
+def read_waypaper_selection(state, folder):
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(state, encoding="utf-8")
+        raw = parser.get("State", "wallpaper", fallback="").splitlines()[0].strip()
+    except (OSError, configparser.Error, IndexError):
+        return ""
+    if not raw:
+        return ""
+    selected = os.path.realpath(os.path.expanduser(raw))
+    root = os.path.realpath(folder)
+    try:
+        if os.path.commonpath((selected, root)) != root:
+            return ""
+    except ValueError:
+        return ""
+    return selected if os.path.isfile(selected) else ""
 
 
 def online_pick():
@@ -952,9 +1193,18 @@ def online_pick():
     if not best:
         die("在线源全部失败")
     ext = ext_of_mime(best)
-    out = os.path.join(ONLINE_DIR, "wall_%d.%s" % (int(time.time()), ext))
+    stamp = int(time.time())
+    out = os.path.join(ONLINE_DIR, "wall_%d.%s" % (stamp, ext))
     os.replace(best, out)
-    finish_image(out, ONLINE_DIR, ONLINE_DIR, ONLINE_KEEP, "在线随机")
+    finish_image(
+        out,
+        ONLINE_DIR,
+        ONLINE_DIR,
+        ONLINE_KEEP,
+        "在线随机",
+        tag="online",
+        image_id=str(stamp),
+    )
 
 
 def gh_urls(url, pattern):
@@ -1099,7 +1349,8 @@ def gallery_pick(source):
     if not best:
         die("下回来的不是图片")
     ext = ext_of_mime(best)
-    out = os.path.join(GALLERY_DIR, "%s-%d.%s" % (source, int(time.time()), ext))
+    stamp = int(time.time())
+    out = os.path.join(GALLERY_DIR, "%s-%d.%s" % (source, stamp, ext))
     os.replace(best, out)
 
     if ext == "jxl":
@@ -1134,30 +1385,53 @@ def gallery_pick(source):
             pass
         out = target
 
-    finish_image(out, GALLERY_DIR, GALLERY_DIR, GALLERY_KEEP, option.label or source)
+    finish_image(
+        out,
+        GALLERY_DIR,
+        GALLERY_DIR,
+        GALLERY_KEEP,
+        option.label or source,
+        tag=source,
+        image_id=str(stamp),
+    )
 
 
 # --------------------------------------------------------------------------
 # Ubuntu deb 缓存
 # --------------------------------------------------------------------------
 
-def ubuntu_flatten(cache):
-    """把包里的图摊平到 flat/，waypaper 不递归子目录。"""
+def ubuntu_flatten(cache, debs):
+    """把包里的有效图片摊平到 flat/，并清掉上一轮的旧链接。"""
     flat = os.path.join(cache, "flat")
     os.makedirs(flat, exist_ok=True)
     found = []
-    for root, dirs, files in os.walk(cache):
-        if root == cache:
-            dirs[:] = [name for name in dirs if name != "flat"]
-        for name in files:
-            if name.lower().endswith((".jpg", ".jpeg", ".png")):
-                found.append(os.path.join(root, name))
-    found.sort()
+    for deb in debs:
+        package = os.path.join(cache, deb.split("_")[0])
+        for root, _, files in os.walk(package):
+            for name in files:
+                if not name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    continue
+                path = os.path.join(root, name)
+                # 包内也可能有符号链接；失效链接会让 waypaper 的日期排序中断。
+                if os.path.isfile(path):
+                    found.append(path)
+    found = sorted(set(found))
+
+    try:
+        old_entries = os.listdir(flat)
+    except OSError:
+        old_entries = []
+    for name in old_entries:
+        path = os.path.join(flat, name)
+        try:
+            if os.path.islink(path) or os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            continue
+
     for index, path in enumerate(found, 1):
         link = os.path.join(flat, "%03d-%s" % (index, os.path.basename(path)))
         try:
-            if os.path.islink(link) or os.path.exists(link):
-                os.remove(link)
             os.symlink(os.path.abspath(path), link)
         except OSError:
             continue
@@ -1242,9 +1516,14 @@ def ubuntu_cache():
                 except OSError:
                     pass
 
-    ubuntu_flatten(cache)
+    ubuntu_flatten(cache, debs)
     try:
-        entries = [name for name in os.listdir(flat) if not name.startswith(".")]
+        entries = [
+            name
+            for name in os.listdir(flat)
+            if not name.startswith(".")
+            and os.path.isfile(os.path.join(flat, name))
+        ]
     except OSError:
         entries = []
     return flat if entries else ""
@@ -1269,34 +1548,27 @@ def current_wallpaper():
     return ""
 
 
-def waypaper_config_for(folder):
-    """生成一份临时 waypaper 配置，folder 指向给定目录。"""
+def waypaper_config_for(folder, out):
+    """继承外观设置，但把目录、状态和旧壁纸选择完全隔离。"""
     base = os.path.join(HOME, ".config", "waypaper", "config.ini")
-    tmp_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
-    out = os.path.join(tmp_dir, "bgselect-waypaper.ini")
-    lines = []
-    if os.path.exists(base):
-        try:
-            with open(base, "r", encoding="utf-8") as handle:
-                lines = handle.read().splitlines()
-        except OSError:
-            lines = []
-    kept = [line for line in lines if not line.startswith("folder =")]
-    keep_final = [line for line in kept if not line.startswith("wallpaper =")]
-    data = []
-    inserted = False
-    for line in keep_final:
-        data.append(line)
-        if not inserted and line.strip().startswith("backend"):
-            data.append("folder = " + folder)
-            inserted = True
-    if not inserted:
-        data.append("folder = " + folder)
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(base, encoding="utf-8")
+    except (OSError, configparser.Error):
+        parser = configparser.ConfigParser(interpolation=None)
+    if not parser.has_section("Settings"):
+        parser.add_section("Settings")
+    parser.set("Settings", "folder", folder)
+    parser.set("Settings", "backend", "none")
+    parser.set("Settings", "monitors", "All")
+    parser.set("Settings", "sort", "name")
+    parser.set("Settings", "use_xdg_state", "True")
+    parser.remove_option("Settings", "wallpaper")
     try:
         with open(out, "w", encoding="utf-8") as handle:
-            handle.write("\n".join(data) + "\n")
+            parser.write(handle)
     except OSError:
-        return base
+        return ""
     return out
 
 
@@ -1347,6 +1619,55 @@ def waypaper_pick(folder=""):
                 pass
 
 
+def safe_name_component(value, fallback):
+    value = re.sub(r"[\s/\\]+", "-", str(value or "").strip())
+    value = re.sub(r"[\x00-\x1f]", "", value)
+    value = re.sub(r"-+", "-", value).strip(" .-")
+    return (value[:64].rstrip(" .-") or fallback)
+
+
+def favorite_info(current):
+    path = os.path.abspath(current)
+    info = image_metadata().get(path)
+    if isinstance(info, dict) and info.get("tag") and info.get("id"):
+        return str(info["tag"]), str(info["id"])
+
+    name = os.path.basename(path)
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    if stem.endswith(".up2x"):
+        stem = stem[:-5]
+    parent = os.path.dirname(path)
+    if parent == SAVE_DIR:
+        return "wallhaven", re.sub(r"^wallhaven-", "", stem)
+    if parent == ONLINE_DIR:
+        return "online", re.sub(r"^wall_", "", stem)
+    if parent == GALLERY_DIR:
+        match = re.fullmatch(r"(.+)-(\d+)", stem)
+        if match:
+            return match.group(1), match.group(2)
+        return "gallery", stem
+    if parent == os.path.join(GALLERY_DIR, ".cache-ubuntu", "flat"):
+        return "ubuntu", re.sub(r"^\d+-", "", stem)
+    return "wallpaper", stem
+
+
+def favorite_filename(current, stamp):
+    tag, image_id = favorite_info(current)
+    tag = safe_name_component(tag, "wallpaper")
+    image_id = safe_name_component(image_id, "image")
+    name = os.path.basename(current)
+    ext = name.rsplit(".", 1)[-1] if "." in name else "img"
+    ext = safe_name_component(ext, "img")
+    return "%s-%s-%s.%s" % (tag, stamp, image_id, ext)
+
+
+def is_favorite_name(name):
+    if name.startswith("local-"):
+        return True
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return re.fullmatch(r".+-\d{8}-\d{6}-.+", stem) is not None
+
+
 def save_current():
     def trash_file(path):
         for cmd in (["gio", "trash", path], ["trash-put", path]):
@@ -1365,9 +1686,10 @@ def save_current():
     current = current_wallpaper()
     if not current or not os.path.isfile(current):
         die("拿不到当前壁纸")
+    current = os.path.abspath(current)
     name = os.path.basename(current)
-    # 当前就是本地收藏，再按一次 e 就取消收藏
-    if os.path.dirname(current) == LOCAL_DIR and name.startswith("local-"):
+    # 新旧命名都识别；当前就是本地收藏时，再按一次 e 就取消。
+    if os.path.dirname(current) == LOCAL_DIR and is_favorite_name(name):
         if trash_file(current):
             notify_wall("已取消收藏", name)
         else:
@@ -1376,9 +1698,8 @@ def save_current():
     if os.path.dirname(current) == LOCAL_DIR:
         notify_wall("不用存", "这张已经在本地了")
         return
-    ext = name.rsplit(".", 1)[-1] if "." in name else "img"
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    target = os.path.join(LOCAL_DIR, "local-%s.%s" % (stamp, ext))
+    target = os.path.join(LOCAL_DIR, favorite_filename(current, stamp))
     try:
         shutil.copy2(current, target)
     except OSError:
@@ -1482,7 +1803,18 @@ def ask_keyword():
     im = im_state()
     im_english()
     returncode, keyword = fuzzel(
-        ["--dmenu", "--prompt", "关键词 ", "--width", "34", "--lines", "1"], ""
+        [
+            "--dmenu",
+            "--prompt",
+            "关键词 ",
+            "--placeholder",
+            "--临时tag · -l 展示候选",
+            "--width",
+            "34",
+            "--lines",
+            "1",
+        ],
+        "",
     )
     im_restore(im)
     return returncode, keyword
@@ -1498,7 +1830,9 @@ def local_pick():
 
 def run_option(name):
     option = OPTIONS.get(name)
-    kind = option.kind if option else "wallhaven"
+    if option is None:
+        return search_wallhaven(name)
+    kind = option.kind
 
     if kind == "local":
         local_pick()
@@ -1510,8 +1844,7 @@ def run_option(name):
         returncode, keyword = ask_keyword()
         if returncode != 0 or not keyword:
             return 0
-        resolve_hosts()
-        fetch_apply("q=" + uri_encode(keyword))
+        return search_wallhaven(keyword)
     elif kind == "gallery":
         gallery_pick(name)
     else:
@@ -1532,8 +1865,9 @@ def usage():
   %(prog)s anime            按预设取一张（见 --list）
   %(prog)s 星空              其他词直接当关键词搜
   %(prog)s -s "cloud sky"   显式搜索
+  %(prog)s -s "cloud --night -l"  加临时 tag，并用 waypaper 展示候选
   %(prog)s -p 110 thing     指定 purity（100/010/001 任意组合，默认 100）
-  %(prog)s --list           列出全部预设
+  %(prog)s --list           列出全部预设（搜索文字里的 --list/-l 是候选图片）
   %(prog)s --url 源名       只打印一个随机图片直链，不下载
   %(prog)s --save-current   把当前壁纸存到本地目录
 
@@ -1541,6 +1875,7 @@ def usage():
           BW_UPSCALE=宽度阈值(默认1920)  BW_UPSCALE_MODE=quality|fast|off
           BW_PURITY=100|010|001 等纯度组合（默认100）
           BW_GALLERY_KEEP=官方图库保留张数（默认40）
+          BW_SEARCH_CANDIDATES=搜索候选缩略图数量（默认9）
           BW_CONFIG=配置文件路径"""
         % {"prog": PROG}
     )
@@ -1567,9 +1902,7 @@ def main(argv):
             keyword_rc, keyword = ask_keyword()
             if keyword_rc != 0 or not keyword:
                 return 0
-            resolve_hosts()
-            fetch_apply("q=" + uri_encode(keyword))
-            return 0
+            return search_wallhaven(keyword)
         if returncode != 0 or not selection:
             return 0
         return run_option(selection.split("\n")[0].split("\t")[0])
@@ -1603,22 +1936,17 @@ def main(argv):
         return 0
 
     if action in ("-s", "--search"):
-        keyword = args[1] if len(args) > 1 else ""
+        keyword = " ".join(args[1:]) if len(args) > 1 else ""
         if not keyword:
             keyword_rc, keyword = ask_keyword()
             if keyword_rc != 0 or not keyword:
                 return 0
-        resolve_hosts()
-        fetch_apply("q=" + uri_encode(keyword))
-        return 0
+        return search_wallhaven(keyword)
 
     name = "anime" if action == "anigirl" else action
     if name in OPTIONS:
         return run_option(name)
-    else:
-        resolve_hosts()
-        fetch_apply(wh_query("", action))
-    return 0
+    return search_wallhaven(action)
 
 
 if __name__ == "__main__":
