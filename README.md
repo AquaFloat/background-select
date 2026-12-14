@@ -10,10 +10,11 @@ wallhaven 分类搜索、还有各个发行版的官方壁纸。
 
 | 版本   | 文件                     | 说明                                       |
 | ------ | ------------------------ | ------------------------------------------ |
-| v1.0.0 | `background-select.bash` | 第一版，纯 bash + jq                       |
-| v2.0.0 | `background-select`      | 第二版，Python 3 + PyYAML，配置直接读 YAML |
+| v1.0.0 | `background-select.bash` | 旧版，纯 bash + jq                         |
+| v2.0.0 | `background-select`      | 推荐版，Python 3 + PyYAML，配置直接读 YAML |
 
-两版行为一致，v2 不再需要 jq / yq，配置也更灵活。选一个装就行。
+**推荐使用 Python 版。** bash 版保留作参考，不再与 Python 版同步；临时 tag、候选画廊、
+新版收藏命名和 Ubuntu 缓存修复都只在 Python 版中提供。Python 版不需要 jq / yq。
 
 ## 依赖
 
@@ -24,6 +25,8 @@ awww  waypaper  fuzzel  curl  file  imagemagick
 ```
 
 v1 额外要 `jq`、`yq`（读 YAML）。v2 只要 `python3` 和 `python-yaml`。
+`-l` 候选画廊还需要 waypaper 支持 `--config-file`、`--state-file` 和
+`--backend none`（已在 waypaper 2.9 上验证）。
 
 按需：
 
@@ -34,12 +37,20 @@ v1 额外要 `jq`、`yq`（读 YAML）。v2 只要 `python3` 和 `python-yaml`�
 
 ## 安装
 
+首次安装 Python 版：
+
 ```bash
 install -Dm755 background-select ~/.config/scripts/background-select
 install -Dm644 config.example.yaml ~/.config/background-select/config.yaml
 ```
 
-装 bash 版就把第一行的文件名换成 `background-select.bash`。
+升级时只替换脚本，**不要再次覆盖已有的 `config.yaml`**：
+
+```bash
+install -Dm755 background-select ~/.config/scripts/background-select
+```
+
+装旧 bash 版就把第一行的文件名换成 `background-select.bash`。
 
 ## 配置
 
@@ -82,7 +93,7 @@ global:
 | ----------------------------- | -------------------------------------- |
 | `github`                      | `repo`、`path`                         |
 | `gnome` / `kde` / `kde_store` | 用 global.endpoints 里的接口           |
-| `ubuntu`                      | 用 global.ubuntu_mirror 和 ubuntu_debs |
+| `ubuntu`                      | 用 `global.endpoints.ubuntu_mirror` 和 `global.ubuntu_debs` |
 | `direct`                      | `url`，直接一张图                      |
 
 ## 用法
@@ -108,8 +119,10 @@ background-select --list                # 列出所有选项
 - `f` 输入关键词搜索
 
 收藏文件命名为 `tag-时间-id.扩展名`，例如 `cloud-night-20261214-153000-abc123.jpg`。
-预设使用预设名作为 tag，搜索使用本次关键词、临时 tag 和全局 tag；在线随机、官方图库和 Ubuntu 也有各自来源名。
-旧的 `local-时间.扩展名` 收藏仍可正常识别和取消。
+预设使用预设名作为 tag，搜索使用本次关键词、临时 tag 和全局 tag；在线随机、官方图库和
+Ubuntu 也有各自来源名。来源信息保存在本地池的 `.background-select-images.json`，
+后台放大后的图片也会继承它。旧图片没有元数据时会按文件名推断；旧的
+`local-时间.扩展名` 收藏仍可正常识别和取消。
 
 搜索文字支持两个附加语法：
 
@@ -118,8 +131,12 @@ background-select --list                # 列出所有选项
   不带它时仍自动挑选当前结果页中宽度最高的一张。
 
 例如 `cloud --night -l`。顶层的 `background-select --list` 仍是列出预设，
-只有搜索文字里的 `--list/-l` 表示候选图片。候选画廊使用独立的 waypaper 配置和状态，
-`backend=none`，不会先把缩略图设成壁纸，也不会修改 waypaper 主配置或执行它的 post command。
+只有搜索文字里的 `--list/-l` 表示候选图片。列表模式取当前结果页的前 N 个有效候选，
+并行下载缩略图；选中后才下载对应原图，直接关闭画廊则不改变壁纸。
+
+候选画廊使用每次运行独立的 waypaper 配置、状态文件和临时目录，并设置
+`backend=none`、`--no-post-command`：不会先把缩略图设成壁纸，不会修改 waypaper
+主配置，也不会重复执行 matugen 等后处理。
 
 ## 它做的事
 
@@ -135,6 +152,7 @@ background-select --list                # 列出所有选项
 | 变量                                    | 默认                                      | 说明                       |
 | --------------------------------------- | ----------------------------------------- | -------------------------- |
 | `BW_CONFIG`                             | `~/.config/background-select/config.yaml` | 配置文件                   |
+| `BW_UBUNTU_MIRROR`                      |                                           | 覆盖 Ubuntu 镜像地址       |
 | `BW_LOCAL_DIR`                          | `~/Pictures/Wallpapers`                   | 本地池                     |
 | `BW_KEEP`                               | 60                                        | wallhaven 池保留张数       |
 | `BW_ONLINE_KEEP`                        | 40                                        | 在线池保留张数             |
@@ -150,7 +168,11 @@ background-select --list                # 列出所有选项
 
 - `wallhaven.cc` 可能被 DNS 污染，脚本用 DoH 查真实 IP 再 `--resolve` 固定住。
 - GitLab 上的壁纸源对浏览器 UA 返回 406，脚本下载时用 curl 默认 UA。
-- waypaper 会把 `--folder` 写回自己的 config.ini，脚本用完会还原，
-  不然本地池会被官方源的目录顶掉。
+- Ubuntu 分支使用 waypaper 的 `--folder` 时，会先备份再还原主配置，避免污染默认本地池；
+  搜索候选画廊则完全使用独立配置，不走备份/恢复流程。
+- Ubuntu 的 `flat/` 是脚本管理的符号链接目录，每次打开都会重建，自动清除旧链接并
+  跳过失效图片；不要把它当作手动存图目录。
 
-  License: MIT
+## 许可证
+
+MIT
